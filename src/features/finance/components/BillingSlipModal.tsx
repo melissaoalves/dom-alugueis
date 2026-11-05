@@ -44,6 +44,13 @@ const fmtDate = (d: string) => new Date(d + 'T00:00:00').toLocaleDateString('pt-
 const fmtShortMonth = (d: string) =>
   new Date(d + 'T00:00:00').toLocaleDateString('pt-BR', { month: 'short' }).replace('.', '')
 
+// Rótulo do mês no histórico: "set" ou, quando o período cobre mais de um mês, "ago-set".
+const fmtHistoryMonth = (h: { referenceMonth: string; startMonth?: string }) => {
+  const end = fmtShortMonth(h.referenceMonth)
+  if (!h.startMonth || h.startMonth.slice(0, 7) === h.referenceMonth.slice(0, 7)) return end
+  return `${fmtShortMonth(h.startMonth)}-${end}`
+}
+
 function daysBetween(start: string, end: string) {
   const ms = new Date(end + 'T00:00:00').getTime() - new Date(start + 'T00:00:00').getTime()
   return Math.round(ms / (1000 * 60 * 60 * 24))
@@ -217,7 +224,7 @@ export function BillingSlipModal({ entry, totalValue, lines, energy, title = 'Co
                           className={`w-full rounded-sm ${i === history.length - 1 ? 'bg-indigo-600' : 'bg-indigo-200'}`}
                           style={{ height: `${Math.max((h.kwh / maxKwh) * 40, 2)}px` }}
                         />
-                        <span className="mt-0.5 text-[10px] text-gray-400">{fmtShortMonth(h.referenceMonth)}</span>
+                        <span className="mt-0.5 text-[10px] text-gray-400">{fmtHistoryMonth(h)}</span>
                       </div>
                     ))}
                   </div>

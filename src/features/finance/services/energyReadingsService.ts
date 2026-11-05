@@ -166,8 +166,10 @@ export interface EnergyBillInfo {
   currDate: string | null
   // tipo da leitura anterior: 'initial' = primeira leitura do relógio (base 0)
   prevKind: EnergyReading['kind'] | null
-  // consumo dos últimos meses do imóvel, do mais antigo para o mais recente
-  history: { referenceMonth: string; kwh: number }[]
+  // consumo dos últimos meses do imóvel, do mais antigo para o mais recente.
+  // startMonth = 1º dia do mês em que o período faturado começou (pode cobrir
+  // mais de um mês, ex.: a 1ª conta que juntou agosto + setembro).
+  history: { referenceMonth: string; kwh: number; startMonth: string }[]
   issuer: { name: string; document: string } | null
 }
 
@@ -195,13 +197,40 @@ export async function getEnergyBillInfo(entry: {
       : Promise.resolve({ data: null }),
   ])
 
+  // Monta o histórico (mais antigo → mais recente) com o mês em que cada período começou.
+  // Regra: uma conta cobre do mês seguinte à conta anterior até o seu mês de referência.
+  // Na 1ª conta de todas, o início é o mês da leitura inicial (base 0) — é assim que
+  // a conta que juntou agosto + setembro aparece como "ago-set".
+  const monthStart = (d: string) => `${d.slice(0, 7)}-01`
+  const addMonth = (ym: string) => {
+    const [y, m] = ym.split('-').map(Number)
+    return m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`
+  }
+  const allReadings = ctx.history[entry.property_id] ?? []
+  const initial = [...allReadings].reverse().find(r => r.kind === 'initial')
+  const atHistoryStart = (past ?? []).length < 6 // alcançamos a 1ª conta do imóvel
+
+  const asc = (past ?? [])
+    .map((p: any) => ({ referenceMonth: p.reference_month as string, kwh: Number(p.energy_kwh) }))
+    .reverse()
+
+  let prevBillRef: string | null = null
+  const history = asc.map((item, i) => {
+    const ref = monthStart(item.referenceMonth)
+    let startMonth: string
+    if (prevBillRef) startMonth = addMonth(prevBillRef)
+    else if (i === 0 && atHistoryStart && initial) startMonth = monthStart(initial.reading_date)
+    else startMonth = ref
+    if (startMonth > ref) startMonth = ref // nunca passa do próprio mês de referência
+    prevBillRef = ref
+    return { ...item, startMonth }
+  })
+
   return {
     prevDate: ctx.previous[entry.id]?.reading_date ?? null,
     currDate: ctx.own[entry.id]?.reading_date ?? null,
     prevKind: ctx.previous[entry.id]?.kind ?? null,
-    history: (past ?? [])
-      .map((p: any) => ({ referenceMonth: p.reference_month, kwh: Number(p.energy_kwh) }))
-      .reverse(),
+    history,
     issuer: profile
       ? { name: `${profile.first_name ?? ''} ${profile.last_name ?? ''}`.trim(), document: profile.document_id ?? '' }
       : null,
