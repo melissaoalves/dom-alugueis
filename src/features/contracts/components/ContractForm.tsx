@@ -25,11 +25,27 @@ function addMonths(dateStr: string, months: number): string {
   return date.toISOString().split('T')[0]
 }
 
-interface ContractFormProps {
-  initialData?: Contract
+function addDays(dateStr: string, days: number): string {
+  const d = new Date(dateStr + 'T00:00:00')
+  d.setDate(d.getDate() + days)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }
 
-export function ContractForm({ initialData }: ContractFormProps) {
+interface ContractFormProps {
+  initialData?: Contract
+  // Modo renovação: pré-preenche a partir de um contrato existente, mas CRIA um novo.
+  // Sugere início = término do anterior + 1 dia e já marca "é uma renovação".
+  renewal?: boolean
+}
+
+export function ContractForm({ initialData, renewal = false }: ContractFormProps) {
+  // No modo renovação o início sugerido é o dia seguinte ao término do contrato anterior.
+  const suggestedStart = renewal && initialData?.end_date
+    ? addDays(initialData.end_date, 1)
+    : (initialData?.start_date ?? '')
   const router = useRouter()
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -38,12 +54,12 @@ export function ContractForm({ initialData }: ContractFormProps) {
 
   const [propertyId, setPropertyId] = useState(initialData?.property_id ?? '')
   const [tenantId, setTenantId] = useState(initialData?.tenant_id ?? '')
-  const [startDate, setStartDate] = useState(initialData?.start_date ?? '')
+  const [startDate, setStartDate] = useState(suggestedStart)
   const [durationMonths, setDurationMonths] = useState(initialData?.duration_months ?? 12)
   const endDate = startDate ? addMonths(startDate, durationMonths) : ''
   const [waterBillingType, setWaterBillingType] = useState<string>(initialData?.water_billing_type ?? 'not_included')
   const [energyBillingType, setEnergyBillingType] = useState<string>(initialData?.energy_billing_type ?? 'not_included')
-  const [isRenewal, setIsRenewal] = useState(initialData?.is_renewal ?? false)
+  const [isRenewal, setIsRenewal] = useState(renewal ? true : (initialData?.is_renewal ?? false))
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>(
     initialData?.payment_methods ?? []
   )
@@ -101,16 +117,17 @@ export function ContractForm({ initialData }: ContractFormProps) {
         forum_city: (formData.get('forum_city') as string) || undefined,
         forum_state: (formData.get('forum_state') as string) || undefined,
         property_destination: ((formData.get('property_destination') as string) || 'residencial') as 'residencial' | 'comercial',
-        status: (initialData?.status === 'rescindido' ? 'rescindido' : 'ativo') as 'ativo' | 'rescindido',
-        is_active: initialData?.status !== 'rescindido',
+        status: (!renewal && initialData?.status === 'rescindido' ? 'rescindido' : 'ativo') as 'ativo' | 'rescindido',
+        is_active: renewal ? true : initialData?.status !== 'rescindido',
         is_renewal: isRenewal,
         rescission_penalty_type: penaltyType as 'none' | 'fixed_months' | 'custom',
         rescission_fixed_months: penaltyType === 'fixed_months' ? fixedMonths : undefined,
       }
 
-      if (initialData) {
+      if (initialData && !renewal) {
         await updateContract(initialData.id, payload)
       } else {
+        // Renovação (ou contrato novo): cria um novo registro, preservando o anterior no histórico.
         await createContract(payload)
       }
 
@@ -125,6 +142,13 @@ export function ContractForm({ initialData }: ContractFormProps) {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6 rounded-lg border border-slate-800 bg-slate-900 p-6">
+      {renewal && (
+        <div className="rounded-md border border-indigo-900/50 bg-indigo-900/20 p-3 text-sm text-indigo-300">
+          Renovação — os dados do contrato anterior foram copiados. Confira o período e o valor do
+          aluguel (ajuste se houver reajuste). Ao salvar, um <strong>novo contrato</strong> é criado e o
+          anterior fica no histórico.
+        </div>
+      )}
       {error && (
         <div className="rounded-md border border-red-900/50 bg-red-900/20 p-3 text-sm text-red-400">
           {error}
@@ -426,7 +450,7 @@ export function ContractForm({ initialData }: ContractFormProps) {
           Cancelar
         </Button>
         <Button type="submit" className="bg-indigo-600 hover:bg-indigo-500 text-white" disabled={loading}>
-          {loading ? 'Salvando...' : initialData ? 'Atualizar Contrato' : 'Firmar Contrato'}
+          {loading ? 'Salvando...' : renewal ? 'Renovar Contrato' : initialData ? 'Atualizar Contrato' : 'Firmar Contrato'}
         </Button>
       </div>
     </form>

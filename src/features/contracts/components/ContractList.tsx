@@ -1,6 +1,6 @@
 import Link from 'next/link'
 import { createClient } from '@/src/shared/utils/supabase/server'
-import { Pencil } from 'lucide-react'
+import { Pencil, RotateCw } from 'lucide-react'
 import { ContractStatusButton } from './ContractStatusButton'
 import { Button } from '@/src/shared/components/ui/Button'
 
@@ -90,6 +90,15 @@ export async function ContractList({ tenantId, propertyId }: ContractListProps =
                   >
                     <Pencil size={13} />
                   </Link>
+                  {status !== 'rescindido' && (
+                    <Link
+                      href={`/dashboard/contracts/${contract.id}/renew`}
+                      title="Renovar contrato"
+                      className="flex h-7 w-7 items-center justify-center rounded-md border border-slate-700 text-slate-400 transition hover:border-indigo-500 hover:text-indigo-300"
+                    >
+                      <RotateCw size={13} />
+                    </Link>
+                  )}
                   {status === 'ativo' && (
                     <ContractStatusButton contract={{
                       ...contract,
