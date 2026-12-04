@@ -39,7 +39,7 @@ export function ContractForm({ initialData }: ContractFormProps) {
   const [propertyId, setPropertyId] = useState(initialData?.property_id ?? '')
   const [tenantId, setTenantId] = useState(initialData?.tenant_id ?? '')
   const [startDate, setStartDate] = useState(initialData?.start_date ?? '')
-  const [durationMonths, setDurationMonths] = useState(12)
+  const [durationMonths, setDurationMonths] = useState(initialData?.duration_months ?? 12)
   const endDate = startDate ? addMonths(startDate, durationMonths) : ''
   const [waterBillingType, setWaterBillingType] = useState<string>(initialData?.water_billing_type ?? 'not_included')
   const [energyBillingType, setEnergyBillingType] = useState<string>(initialData?.energy_billing_type ?? 'not_included')
