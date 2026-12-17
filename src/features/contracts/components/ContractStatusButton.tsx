@@ -23,23 +23,57 @@ function calcPenalty(type: string, fixedMonths: number, rentValue: number, custo
   return 0
 }
 
-// Proporcional do mês da SAÍDA: dias ocupados do dia 1º (ou do início do contrato, se ele
-// começou neste mesmo mês) até o dia da saída, inclusive. Base comercial de 30 dias.
-// Ex.: saída 15/12 → 15 dias → 15/30 do valor.
+const DAY_MS = 1000 * 60 * 60 * 24
+
+function parseLocalDate(dateStr: string): Date {
+  const [y, m, d] = dateStr.split('-').map(Number)
+  return new Date(y, m - 1, d)
+}
+
+function lastDayOfMonth(year: number, month0: number): number {
+  return new Date(year, month0 + 1, 0).getDate()
+}
+
+// Dia do mês limitado ao último dia real (evita transbordo de 31 em meses curtos).
+function dayInMonth(year: number, month0: number, day: number): Date {
+  return new Date(year, month0, Math.min(day, lastDayOfMonth(year, month0)))
+}
+
+// Mês de referência (YYYY-MM-01) da parcela cujo ciclo de faturamento contém a data.
+// Espelha generateMonthEntries: o ciclo da referência M vai de dayInMonth(M, dueDay)
+// até dayInMonth(M+1, dueDay). Uma saída no meio desse ciclo pertence à parcela M,
+// que pode ser o mês ANTERIOR ao da data da saída.
+// Ex.: vencimento dia 30, saída 15/12 → parcela de novembro (fatura 30/11 → 30/12).
+function cycleRefMonth(dateStr: string, dueDay: number): { year: number; month0: number } {
+  const [y, m, d] = dateStr.split('-').map(Number)
+  const month0 = m - 1
+  const startDay = Math.min(dueDay, lastDayOfMonth(y, month0))
+  if (d >= startDay) return { year: y, month0 }
+  return month0 === 0 ? { year: y - 1, month0: 11 } : { year: y, month0: month0 - 1 }
+}
+
+// Proporcional da parcela de saída: dias ocupados dentro do ciclo de faturamento
+// (do início do ciclo — ou do início do contrato, se mais tarde — até a data da saída).
+// Base comercial de 30 dias, igual ao gerador de mensalidades.
 function calcExitProRata(
   rescissionDate: string,
   contractStartDate: string,
+  dueDay: number,
   value: number,
 ): { amount: number; days: number } {
-  const [ry, rm, rd] = rescissionDate.split('-').map(Number)
-  const [cy, cmo, cd] = contractStartDate.split('-').map(Number)
+  const ref = cycleRefMonth(rescissionDate, dueDay)
+  const cycleStart = dayInMonth(ref.year, ref.month0, dueDay)
+  const nextMonth0 = ref.month0 === 11 ? 0 : ref.month0 + 1
+  const nextYear = ref.month0 === 11 ? ref.year + 1 : ref.year
+  const cycleEnd = dayInMonth(nextYear, nextMonth0, dueDay)
+  const cycleDays = Math.round((cycleEnd.getTime() - cycleStart.getTime()) / DAY_MS)
 
-  let startDay = 1
-  if (cy === ry && cmo === rm && cd > 1) startDay = cd // contrato começou no mês da saída
-
-  const days = Math.max(0, rd - startDay + 1)
-  const factor = Math.min(days / 30, 1)
-  return { amount: round2(factor * value), days }
+  const contractStart = parseLocalDate(contractStartDate)
+  const resc = parseLocalDate(rescissionDate)
+  const actualStart = contractStart.getTime() > cycleStart.getTime() ? contractStart : cycleStart
+  const days = Math.max(0, Math.round((resc.getTime() - actualStart.getTime()) / DAY_MS))
+  const amount = cycleDays > 0 && days >= cycleDays ? value : round2((value / 30) * days)
+  return { amount, days }
 }
 
 interface EntryRow {
@@ -112,18 +146,22 @@ export function ContractStatusButton({ contract }: Props) {
   const energyFixed = contract.energy_billing_type === 'fixed' ? (contract.energy_value ?? 0) : 0
   const hasConsumption = waterBilling === 'consumption' || contract.energy_billing_type === 'consumption'
 
-  // Mês da saída (1º dia), para separar "meses anteriores" do proporcional
-  const [ey, em] = rescissionDate.split('-')
-  const exitMonth = `${ey}-${em}-01`
-  const exitMonthLabel = `${MONTH_NAMES[Number(em) - 1]} de ${ey}`
+  const dueDay = contract.due_day ?? 10
+
+  // Parcela de saída = aquela cujo ciclo de faturamento contém a data da saída.
+  // Com vencimento no fim do mês, costuma ser o mês ANTERIOR ao da saída
+  // (ex.: vencimento 30, saída 15/12 → parcela de novembro, que fatura 30/11 → 30/12).
+  const exitRef = cycleRefMonth(rescissionDate, dueDay)
+  const exitMonth = `${exitRef.year}-${pad(exitRef.month0 + 1)}-01`
+  const exitMonthLabel = `${MONTH_NAMES[exitRef.month0]} de ${exitRef.year}`
 
   const penalty = calcPenalty(penaltyType, fixedMonths, rentValue, customPenalty)
 
-  // Proporcional do mês da saída (dias ocupados × aluguel + água/energia fixas)
-  const proRataInfo = calcExitProRata(rescissionDate, contract.start_date, rentValue)
+  // Proporcional da parcela de saída (dias ocupados × aluguel + água/energia fixas)
+  const proRataInfo = calcExitProRata(rescissionDate, contract.start_date, dueDay, rentValue)
   const proRataRent = proRataInfo.amount
-  const proRataWater = waterFixed > 0 ? calcExitProRata(rescissionDate, contract.start_date, waterFixed).amount : 0
-  const proRataEnergy = energyFixed > 0 ? calcExitProRata(rescissionDate, contract.start_date, energyFixed).amount : 0
+  const proRataWater = waterFixed > 0 ? calcExitProRata(rescissionDate, contract.start_date, dueDay, waterFixed).amount : 0
+  const proRataEnergy = energyFixed > 0 ? calcExitProRata(rescissionDate, contract.start_date, dueDay, energyFixed).amount : 0
   const proRataDays = proRataInfo.days
   const proRataNonEnergy = round2(proRataRent + proRataWater)
   const proRata = round2(proRataNonEnergy + proRataEnergy)
@@ -151,10 +189,18 @@ export function ContractStatusButton({ contract }: Props) {
     }
   }
 
+  // Energia de consumo já lançada na PRÓPRIA parcela de saída (não é "mês anterior",
+  // mas também precisa ser quitada). Ex.: consumo de energia da parcela de novembro.
+  const exitEntry = entries.find(e => e.reference_month === exitMonth)
+  const exitEnergyConsumption = contract.energy_billing_type === 'consumption' && exitEntry && !exitEntry.energy_paid
+    ? Math.max(0, round2((Number(exitEntry.energy_amount) || 0) - (Number(exitEntry.energy_caucao_amount) || 0)))
+    : 0
+
   // Aluguel + água que o caução pode cobrir: meses anteriores em aberto + proporcional da saída
   const rentToCover = round2(priorTotal + proRataNonEnergy)
-  // Energia que o caução pode cobrir: energia em aberto (meses anteriores) + energia fixa do proporcional
-  const energyToSettle = round2(openEnergyTotal + proRataEnergy)
+  // Energia que o caução pode cobrir: energia em aberto (anteriores) + energia fixa do proporcional
+  // + energia de consumo já lançada na parcela de saída.
+  const energyToSettle = round2(openEnergyTotal + proRataEnergy + exitEnergyConsumption)
 
   // Distribuição do caução: multa + avarias primeiro, depois aluguel+água, depois energia. Cada parte capada no que sobra.
   const caucaoForRent = Math.max(0, round2(guaranteeAmount - (applyPenaltyToCaucao ? penalty : 0) - damages))
@@ -209,23 +255,30 @@ export function ContractStatusButton({ contract }: Props) {
       })
       const proRataRentCover = payRentWithCaucao ? round2(Math.min(proRataNonEnergy, remainingRent)) : 0
 
-      // Distribui o caução de energia: energia em aberto (anteriores), depois a energia fixa do proporcional.
+      // Distribui o caução de energia: energia em aberto (anteriores), depois a energia da parcela
+      // de saída (fixa do proporcional + consumo já lançado nela).
       let remainingEnergy = energyCovered
       const priorEnergyCovers = openEnergyItems.map(it => {
         const cover = payEnergyWithCaucao ? Math.min(it.amount, remainingEnergy) : 0
         remainingEnergy = round2(remainingEnergy - cover)
         return { id: it.id, amount: it.amount, cover: round2(cover) }
       })
-      const proRataEnergyCover = payEnergyWithCaucao ? round2(Math.min(proRataEnergy, remainingEnergy)) : 0
+      const exitEnergyChargedTotal = round2(proRataEnergy + exitEnergyConsumption)
+      const exitEnergyCoverTotal = payEnergyWithCaucao ? round2(Math.min(exitEnergyChargedTotal, remainingEnergy)) : 0
+      remainingEnergy = round2(remainingEnergy - exitEnergyCoverTotal)
 
-      // 1) Lançamento proporcional do mês da saída
-      if ((generateProRata || payRentWithCaucao || payEnergyWithCaucao) && proRata > 0) {
+      // 1) Lançamento proporcional da parcela de saída
+      if ((generateProRata || payRentWithCaucao || payEnergyWithCaucao) && (proRata > 0 || exitEnergyChargedTotal > 0)) {
         const { data: { user } } = await supabase.auth.getUser()
         if (user) {
           // Ao abater do caução, a multa não é cobrada do inquilino neste lançamento
           const chargePenaltyToTenant = penalty > 0 && !applyPenaltyToCaucao && !payRentWithCaucao
           const nonEnergyFullyCovered = proRataNonEnergy <= 0 || proRataRentCover >= proRataNonEnergy - 0.001
-          const energyFullyCovered = proRataEnergy > 0 && proRataEnergyCover >= proRataEnergy - 0.001
+          const energyFullyCovered = exitEnergyChargedTotal > 0 && exitEnergyCoverTotal >= exitEnergyChargedTotal - 0.001
+          // Energia de consumo já lançada na parcela é preservada; energia fixa usa o proporcional.
+          const exitEnergyAmount = contract.energy_billing_type === 'consumption'
+            ? (exitEntry?.energy_amount ?? null)
+            : (proRataEnergy > 0 ? proRataEnergy : null)
 
           const { error: entryErr } = await supabase
             .from('monthly_entries')
@@ -237,7 +290,7 @@ export function ContractStatusButton({ contract }: Props) {
               due_date: rescissionDate,
               rent_value: proRataRent,
               water_amount: proRataWater > 0 ? proRataWater : null,
-              energy_amount: proRataEnergy > 0 ? proRataEnergy : null,
+              energy_amount: exitEnergyAmount,
               extra_amount: chargePenaltyToTenant ? penalty : null,
               extra_description: chargePenaltyToTenant ? 'Multa rescisória' : null,
               is_paid: nonEnergyFullyCovered && proRataRentCover > 0 && !chargePenaltyToTenant,
@@ -246,8 +299,8 @@ export function ContractStatusButton({ contract }: Props) {
               payment_date: proRataRentCover > 0 ? rescissionDate : null,
               energy_paid: energyFullyCovered,
               energy_payment_date: energyFullyCovered ? rescissionDate : null,
-              energy_caucao_amount: proRataEnergyCover,
-              notes: `Rescisão — proporcional ${proRataDays} dia(s) de ${exitMonthLabel}`,
+              energy_caucao_amount: exitEnergyCoverTotal,
+              notes: `Rescisão — proporcional ${proRataDays} dia(s) na parcela de ${exitMonthLabel}`,
             }, { onConflict: 'contract_id,reference_month', ignoreDuplicates: false })
           if (entryErr) throw new Error(`Erro ao gerar lançamento: ${entryErr.message}`)
         }
