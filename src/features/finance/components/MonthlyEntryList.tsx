@@ -38,11 +38,17 @@ function entryCaucao(e: any): number {
   return Math.min(Math.max(Number(e.caucao_amount) || 0, 0), nonEnergy)
 }
 
+// Parte da energia quitada com o caução (não conta como recebido nem a receber)
+function entryEnergyCaucao(e: any): number {
+  return Math.min(Math.max(Number(e.energy_caucao_amount) || 0, 0), entryEnergy(e))
+}
+
 // Valor recebido do lançamento (aluguel+água e energia à parte); exclui o que veio do caução.
 function entryReceived(e: any): number {
   const energy = entryEnergy(e)
   const tenantOwedNonEnergy = (entryTotal(e) - energy) - entryCaucao(e)
-  return (e.is_paid ? tenantOwedNonEnergy : 0) + (e.energy_paid ? energy : 0)
+  const energyReceived = energy - entryEnergyCaucao(e)
+  return (e.is_paid ? tenantOwedNonEnergy : 0) + (e.energy_paid ? energyReceived : 0)
 }
 
 // Valor ainda a receber do inquilino (exclui a parte quitada com caução)

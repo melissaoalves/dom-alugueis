@@ -77,11 +77,14 @@ export function MonthlyEntryCard({ entry, onUpdate }: Props) {
   const caucaoAmount = Math.min(Math.max(Number(entry.caucao_amount) || 0, 0), nonEnergyTotal)
   const settledByCaucao = caucaoAmount > 0
   const energyPaid: boolean = !!entry.energy_paid
+  // Parte da energia quitada com o caução (não conta como recebido). Pode ser parcial.
+  const energyCaucao = Math.min(Math.max(Number(entry.energy_caucao_amount) || 0, 0), energyTotal)
+  const settledEnergyByCaucao = energyCaucao > 0
   const fullyPaid = aluguelPaid && (!hasEnergyBill || energyPaid)
   const partiallyPaid = !fullyPaid && (aluguelPaid || settledByCaucao || (hasEnergyBill && energyPaid))
 
   // Quitado com caução não é "a receber": sai do total exibido como valor a cobrar
-  const displayTotal = totalValue - caucaoAmount
+  const displayTotal = totalValue - caucaoAmount - energyCaucao
 
   const status = fullyPaid
     ? { text: 'Pago', badge: 'bg-emerald-900/40 text-emerald-400', dot: 'bg-emerald-400', border: 'border-emerald-900/50' }
@@ -101,7 +104,7 @@ export function MonthlyEntryCard({ entry, onUpdate }: Props) {
       if (action === 'unpay-aluguel') {
         await updateMonthlyEntry(entry.id, { is_paid: false, settled_by_caucao: false, caucao_amount: 0, payment_date: null })
       } else if (action === 'unpay-energy') {
-        await updateMonthlyEntry(entry.id, { energy_paid: false, energy_payment_date: null })
+        await updateMonthlyEntry(entry.id, { energy_paid: false, energy_payment_date: null, energy_caucao_amount: 0 })
       } else {
         await updateMonthlyEntry(entry.id, {
           water_amount: waterBilling === 'consumption' && water !== '' ? Number(water) : undefined,
@@ -360,7 +363,9 @@ export function MonthlyEntryCard({ entry, onUpdate }: Props) {
                 </div>
                 {energyPaid ? (
                   <div className="flex items-center gap-3">
-                    <span className="text-xs text-emerald-400">Pago em {fmtDate(entry.energy_payment_date)}</span>
+                    <span className={`text-xs ${settledEnergyByCaucao ? 'text-indigo-300' : 'text-emerald-400'}`}>
+                      {settledEnergyByCaucao ? 'Quitado c/ caução' : `Pago em ${fmtDate(entry.energy_payment_date)}`}
+                    </span>
                     <button onClick={() => handleSave('unpay-energy')} disabled={saving}
                       className="rounded-md border border-slate-700 px-2.5 py-1 text-xs text-slate-400 transition hover:border-rose-900/50 hover:text-rose-400 disabled:opacity-50">
                       Desfazer
@@ -392,7 +397,11 @@ export function MonthlyEntryCard({ entry, onUpdate }: Props) {
           {!aluguelPaid && settledByCaucao && (
             <span className="text-indigo-300/80">{fmt(caucaoAmount)} quitado c/ caução · falta {fmt(nonEnergyTotal - caucaoAmount)}</span>
           )}
-          {hasEnergyBill && energyPaid && <span>Energia paga em {fmtDate(entry.energy_payment_date)}</span>}
+          {hasEnergyBill && energyPaid && (
+            <span className={settledEnergyByCaucao ? 'text-indigo-300/80' : undefined}>
+              {settledEnergyByCaucao ? 'Energia quitada c/ caução' : `Energia paga em ${fmtDate(entry.energy_payment_date)}`}
+            </span>
+          )}
           {hasEnergyBill && aluguelPaid && !energyPaid && <span className="text-amber-500/80">Energia pendente</span>}
           {hasEnergyBill && !aluguelPaid && energyPaid && <span className="text-amber-500/80">Aluguel pendente</span>}
           {entry.notes && <span className="text-slate-600">· {entry.notes}</span>}

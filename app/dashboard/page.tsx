@@ -22,6 +22,7 @@ interface EntryWithContract {
   settled_by_caucao?: boolean | null
   caucao_amount?: number | null
   energy_paid?: boolean | null
+  energy_caucao_amount?: number | null
   due_date: string
   rent_value?: number | null
   water_amount: number | null
@@ -58,11 +59,17 @@ function caucaoPart(e: EntryWithContract): number {
   return Math.min(Math.max(Number(e.caucao_amount) || 0, 0), nonEnergy)
 }
 
+// Parte da energia quitada com o caução (não conta como recebido nem a receber)
+function energyCaucaoPart(e: EntryWithContract): number {
+  return Math.min(Math.max(Number(e.energy_caucao_amount) || 0, 0), energyPart(e))
+}
+
 // Valor efetivamente recebido: aluguel+água (is_paid) e energia (energy_paid) à parte; exclui o caução.
 function receivedPart(e: EntryWithContract): number {
   const energy = energyPart(e)
   const tenantOwedNonEnergy = (calcTotal(e) - energy) - caucaoPart(e)
-  return (e.is_paid ? tenantOwedNonEnergy : 0) + (e.energy_paid ? energy : 0)
+  const energyReceived = energy - energyCaucaoPart(e)
+  return (e.is_paid ? tenantOwedNonEnergy : 0) + (e.energy_paid ? energyReceived : 0)
 }
 
 // Valor ainda a receber do inquilino (exclui a parte quitada com caução)
@@ -112,7 +119,7 @@ async function DashboardContent({ month, year }: { month: number; year: number }
     supabase.from('profiles').select('first_name').eq('id', user.id).single(),
 
     supabase.from('monthly_entries')
-      .select('is_paid, settled_by_caucao, caucao_amount, energy_paid, due_date, rent_value, water_amount, energy_amount, extra_amount, contract:contracts(rent_value, water_billing_type, water_value, energy_billing_type, energy_value)')
+      .select('is_paid, settled_by_caucao, caucao_amount, energy_paid, energy_caucao_amount, due_date, rent_value, water_amount, energy_amount, extra_amount, contract:contracts(rent_value, water_billing_type, water_value, energy_billing_type, energy_value)')
       .eq('owner_id', user.id)
       .gte('due_date', firstDay)
       .lte('due_date', lastDay),
@@ -144,7 +151,7 @@ async function DashboardContent({ month, year }: { month: number; year: number }
       .order('end_date', { ascending: true }),
 
     supabase.from('monthly_entries')
-      .select('due_date, is_paid, settled_by_caucao, caucao_amount, energy_paid, rent_value, water_amount, energy_amount, extra_amount, contract:contracts(rent_value, water_billing_type, water_value, energy_billing_type, energy_value)')
+      .select('due_date, is_paid, settled_by_caucao, caucao_amount, energy_paid, energy_caucao_amount, rent_value, water_amount, energy_amount, extra_amount, contract:contracts(rent_value, water_billing_type, water_value, energy_billing_type, energy_value)')
       .eq('owner_id', user.id)
       .gte('due_date', chartStart)
       .lte('due_date', chartEnd),

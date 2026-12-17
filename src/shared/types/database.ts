@@ -151,6 +151,7 @@ export interface MonthlyEntry {
   caucao_amount?: number | null // valor do aluguel+água quitado com o caução (0 = nenhum)
   energy_paid?: boolean       // pagamento da energia (separado)
   energy_payment_date?: string | null
+  energy_caucao_amount?: number | null // valor da energia quitado com o caução (0 = nenhum)
   notes?: string
   waive_late_fees?: boolean
   // Detalhamento da leitura de energia (snapshot do que foi faturado)

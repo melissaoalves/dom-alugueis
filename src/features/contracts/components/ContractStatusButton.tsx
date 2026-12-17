@@ -8,7 +8,14 @@ import { createClient } from '@/src/shared/utils/supabase/client'
 const fmt = (v: number) =>
   new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v)
 
+const round2 = (v: number) => Math.round(v * 100) / 100
+
 function pad(n: number) { return String(n).padStart(2, '0') }
+
+const MONTH_NAMES = [
+  'janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho',
+  'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro',
+]
 
 function calcPenalty(type: string, fixedMonths: number, rentValue: number, customAmount: number): number {
   if (type === 'fixed_months') return fixedMonths * rentValue
@@ -16,37 +23,36 @@ function calcPenalty(type: string, fixedMonths: number, rentValue: number, custo
   return 0
 }
 
-// Proporcional da rescisão = apenas os DIAS EXTRAS entre o vencimento (due_day) e o dia da
-// rescisão, no mês da rescisão. Se a rescisão cai em dia <= due_day, não há dias extras:
-// aquele período já é cobrado como mensalidade (evita contar o mês duas vezes com o "em aberto").
-function calcProRata(
+// Proporcional do mês da SAÍDA: dias ocupados do dia 1º (ou do início do contrato, se ele
+// começou neste mesmo mês) até o dia da saída, inclusive. Base comercial de 30 dias.
+// Ex.: saída 15/12 → 15 dias → 15/30 do valor.
+function calcExitProRata(
   rescissionDate: string,
-  dueDay: number,
   contractStartDate: string,
-  rentValue: number
-): { amount: number; periodStart: string; periodLabel: string } {
+  value: number,
+): { amount: number; days: number } {
   const [ry, rm, rd] = rescissionDate.split('-').map(Number)
   const [cy, cmo, cd] = contractStartDate.split('-').map(Number)
 
-  // Início do período extra: o vencimento no mês da rescisão.
-  // Se o contrato começou neste mesmo mês, depois do vencimento, começa no início do contrato.
-  let startDay = dueDay
-  if (cy === ry && cmo === rm && cd > dueDay) startDay = cd
+  let startDay = 1
+  if (cy === ry && cmo === rm && cd > 1) startDay = cd // contrato começou no mês da saída
 
-  const extraDays = rd - startDay
-  if (extraDays <= 0) {
-    return { amount: 0, periodStart: rescissionDate, periodLabel: 'Sem dias extras a cobrar' }
-  }
+  const days = Math.max(0, rd - startDay + 1)
+  const factor = Math.min(days / 30, 1)
+  return { amount: round2(factor * value), days }
+}
 
-  // Divisor padrão de 30 dias para cálculo comercial pro-rata
-  const amount = Math.round((extraDays / 30) * rentValue * 100) / 100
-  const label = `${pad(startDay)}/${pad(rm)}/${ry} a ${pad(rd)}/${pad(rm)}/${ry} (${extraDays} dias)`
-
-  return {
-    amount,
-    periodStart: `${ry}-${pad(rm)}-${pad(startDay)}`,
-    periodLabel: label,
-  }
+interface EntryRow {
+  id: string
+  reference_month: string
+  is_paid: boolean
+  caucao_amount: number | null
+  rent_value: number | null
+  water_amount: number | null
+  energy_amount: number | null
+  energy_paid: boolean | null
+  energy_caucao_amount: number | null
+  extra_amount: number | null
 }
 
 interface Contract {
@@ -76,13 +82,9 @@ export function ContractStatusButton({ contract }: Props) {
   const router = useRouter()
   const [showModal, setShowModal] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [loadingLastPayment, setLoadingLastPayment] = useState(false)
+  const [loadingData, setLoadingData] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [lastPaidRefMonth, setLastPaidRefMonth] = useState<string | null>(null)
-  // Aluguel + água em aberto (energia à parte) das mensalidades já lançadas, mais antigo primeiro.
-  const [outstanding, setOutstanding] = useState<{ total: number; items: { id: string; nonEnergy: number }[] }>(
-    { total: 0, items: [] }
-  )
+  const [entries, setEntries] = useState<EntryRow[]>([])
 
   const today = (() => {
     const d = new Date()
@@ -94,8 +96,9 @@ export function ContractStatusButton({ contract }: Props) {
   const [damages, setDamages] = useState(0)
   const [applyPenaltyToCaucao, setApplyPenaltyToCaucao] = useState(true)
   const [generateProRata, setGenerateProRata] = useState(true)
-  // Abater o aluguel proporcional do caução: o inquilino não paga, a cobrança já fica quitada
-  const [payRentWithCaucao, setPayRentWithCaucao] = useState(false)
+  // Abater do caução (o inquilino não paga, a cobrança fica quitada com o caução)
+  const [payRentWithCaucao, setPayRentWithCaucao] = useState(false)   // aluguel + água
+  const [payEnergyWithCaucao, setPayEnergyWithCaucao] = useState(false) // energia / consumo em aberto
 
   if (contract.status === 'rescindido') return null
 
@@ -103,81 +106,85 @@ export function ContractStatusButton({ contract }: Props) {
   const fixedMonths = contract.rescission_fixed_months ?? 3
   const rentValue = contract.rent_value ?? 0
   const guaranteeAmount = contract.guarantee_amount ?? 0
+  const waterBilling = contract.water_billing_type ?? 'not_included'
 
-  const waterFixed = contract.water_billing_type === 'fixed' ? (contract.water_value ?? 0) : 0
+  const waterFixed = waterBilling === 'fixed' ? (contract.water_value ?? 0) : 0
   const energyFixed = contract.energy_billing_type === 'fixed' ? (contract.energy_value ?? 0) : 0
-  const hasConsumption = contract.water_billing_type === 'consumption' || contract.energy_billing_type === 'consumption'
+  const hasConsumption = waterBilling === 'consumption' || contract.energy_billing_type === 'consumption'
+
+  // Mês da saída (1º dia), para separar "meses anteriores" do proporcional
+  const [ey, em] = rescissionDate.split('-')
+  const exitMonth = `${ey}-${em}-01`
+  const exitMonthLabel = `${MONTH_NAMES[Number(em) - 1]} de ${ey}`
 
   const penalty = calcPenalty(penaltyType, fixedMonths, rentValue, customPenalty)
-  const proRataResult = calcProRata(
-    rescissionDate,
-    contract.due_day ?? 1,
-    contract.start_date,
-    rentValue,
-  )
-  const proRataWaterResult = waterFixed > 0 ? calcProRata(rescissionDate, contract.due_day ?? 1, contract.start_date, waterFixed) : null
-  const proRataEnergyResult = energyFixed > 0 ? calcProRata(rescissionDate, contract.due_day ?? 1, contract.start_date, energyFixed) : null
 
-  const proRataRent = proRataResult.amount
-  const proRataWater = proRataWaterResult?.amount ?? 0
-  const proRataEnergy = proRataEnergyResult?.amount ?? 0
-  const proRata = proRataRent + proRataWater + proRataEnergy
+  // Proporcional do mês da saída (dias ocupados × aluguel + água/energia fixas)
+  const proRataInfo = calcExitProRata(rescissionDate, contract.start_date, rentValue)
+  const proRataRent = proRataInfo.amount
+  const proRataWater = waterFixed > 0 ? calcExitProRata(rescissionDate, contract.start_date, waterFixed).amount : 0
+  const proRataEnergy = energyFixed > 0 ? calcExitProRata(rescissionDate, contract.start_date, energyFixed).amount : 0
+  const proRataDays = proRataInfo.days
+  const proRataNonEnergy = round2(proRataRent + proRataWater)
+  const proRata = round2(proRataNonEnergy + proRataEnergy)
 
-  // Aluguel + água que o inquilino deve e o caução pode cobrir: em aberto + proporcional da rescisão
-  const rentToCover = Math.round((outstanding.total + proRataRent + proRataWater) * 100) / 100
-  // Caução disponível para aluguel+água (depois de reservar multa e avarias)
-  const caucaoForRent = Math.max(0, Math.round((guaranteeAmount - (applyPenaltyToCaucao ? penalty : 0) - damages) * 100) / 100)
-  // O caução cobre só até o limite dele; o que passar o inquilino continua devendo
+  // Mensalidades ANTERIORES em aberto (meses cheios antes do mês da saída) — aluguel + água, energia à parte.
+  // Já desconta o que porventura esteja quitado com caução. Mais antigo primeiro.
+  const priorItems: { id: string; nonEnergy: number }[] = []
+  let priorTotal = 0
+  // Energia/consumo em aberto (meses anteriores) — para abater do caução, se marcado.
+  const openEnergyItems: { id: string; amount: number }[] = []
+  let openEnergyTotal = 0
+
+  for (const e of entries) {
+    const isExitMonth = e.reference_month === exitMonth
+    if (!e.is_paid && !isExitMonth) {
+      const rent = e.rent_value ?? contract.rent_value ?? 0
+      const water = waterBilling === 'fixed' ? (e.water_amount || contract.water_value || 0)
+        : waterBilling === 'consumption' ? (e.water_amount || 0) : 0
+      const nonEnergy = round2(rent + water + (e.extra_amount || 0) - (Number(e.caucao_amount) || 0))
+      if (nonEnergy > 0) { priorTotal = round2(priorTotal + nonEnergy); priorItems.push({ id: e.id, nonEnergy }) }
+    }
+    if (!e.energy_paid && !isExitMonth) {
+      const en = round2((e.energy_amount || 0) - (Number(e.energy_caucao_amount) || 0))
+      if (en > 0) { openEnergyTotal = round2(openEnergyTotal + en); openEnergyItems.push({ id: e.id, amount: en }) }
+    }
+  }
+
+  // Aluguel + água que o caução pode cobrir: meses anteriores em aberto + proporcional da saída
+  const rentToCover = round2(priorTotal + proRataNonEnergy)
+  // Energia que o caução pode cobrir: energia em aberto (meses anteriores) + energia fixa do proporcional
+  const energyToSettle = round2(openEnergyTotal + proRataEnergy)
+
+  // Distribuição do caução: multa + avarias primeiro, depois aluguel+água, depois energia. Cada parte capada no que sobra.
+  const caucaoForRent = Math.max(0, round2(guaranteeAmount - (applyPenaltyToCaucao ? penalty : 0) - damages))
   const rentCovered = payRentWithCaucao ? Math.min(rentToCover, caucaoForRent) : 0
-  const rentExcess = Math.round((rentToCover - rentCovered) * 100) / 100
+  const caucaoForEnergy = Math.max(0, round2(caucaoForRent - rentCovered))
+  const energyCovered = payEnergyWithCaucao ? Math.min(energyToSettle, caucaoForEnergy) : 0
 
-  const caucaoDeductions = (applyPenaltyToCaucao ? penalty : 0) + damages + rentCovered
-  const caucaoBalance = guaranteeAmount - caucaoDeductions
+  const rentExcess = round2(rentToCover - rentCovered)
+  const energyExcess = round2(energyToSettle - energyCovered)
+
+  const caucaoDeductions = round2((applyPenaltyToCaucao ? penalty : 0) + damages + rentCovered + energyCovered)
+  const caucaoBalance = round2(guaranteeAmount - caucaoDeductions)
 
   const openModal = async () => {
     setShowModal(true)
-    setLoadingLastPayment(true)
+    setLoadingData(true)
     setPayRentWithCaucao(false)
+    setPayEnergyWithCaucao(false)
     try {
       const supabase = createClient()
-      const [{ data: lastPaid }, { data: entries }] = await Promise.all([
-        supabase
-          .from('monthly_entries')
-          .select('reference_month')
-          .eq('contract_id', contract.id)
-          .eq('is_paid', true)
-          .order('reference_month', { ascending: false })
-          .limit(1)
-          .maybeSingle(),
-        supabase
-          .from('monthly_entries')
-          .select('id, reference_month, is_paid, caucao_amount, rent_value, water_amount, extra_amount')
-          .eq('contract_id', contract.id)
-          .order('reference_month', { ascending: true }),
-      ])
-      setLastPaidRefMonth(lastPaid?.reference_month ?? null)
-
-      // Aluguel + água ainda devido pelo inquilino (energia à parte). Já desconta o que
-      // porventura já esteja quitado com caução (caucao_amount). Mais antigo primeiro.
-      const wb = contract.water_billing_type ?? 'not_included'
-      let total = 0
-      const items: { id: string; nonEnergy: number }[] = []
-      for (const e of entries ?? []) {
-        if (e.is_paid) continue
-        const rent = e.rent_value ?? contract.rent_value ?? 0
-        const water = wb === 'fixed' ? (e.water_amount || contract.water_value || 0) : wb === 'consumption' ? (e.water_amount || 0) : 0
-        const nonEnergy = rent + water + (e.extra_amount || 0)
-        const owed = Math.round((nonEnergy - (Number(e.caucao_amount) || 0)) * 100) / 100
-        if (owed <= 0) continue
-        total += owed
-        items.push({ id: e.id, nonEnergy: owed })
-      }
-      setOutstanding({ total: Math.round(total * 100) / 100, items })
+      const { data } = await supabase
+        .from('monthly_entries')
+        .select('id, reference_month, is_paid, caucao_amount, rent_value, water_amount, energy_amount, energy_paid, energy_caucao_amount, extra_amount')
+        .eq('contract_id', contract.id)
+        .order('reference_month', { ascending: true })
+      setEntries((data as EntryRow[]) ?? [])
     } catch {
-      setLastPaidRefMonth(null)
-      setOutstanding({ total: 0, items: [] })
+      setEntries([])
     } finally {
-      setLoadingLastPayment(false)
+      setLoadingData(false)
     }
   }
 
@@ -191,31 +198,34 @@ export function ContractStatusButton({ contract }: Props) {
         .from('contracts')
         .update({ status: 'rescindido', is_active: false, end_date: rescissionDate })
         .eq('id', contract.id)
-
       if (contractErr) throw new Error(contractErr.message)
 
-      // Distribui o caução disponível: mais antigo primeiro (em aberto), depois o proporcional.
-      // Cada lançamento é coberto só até o limite do caução; o que passar continua a receber.
-      let remaining = rentCovered
-      const outstandingCovers = outstanding.items.map(it => {
-        const cover = payRentWithCaucao ? Math.min(it.nonEnergy, remaining) : 0
-        remaining = Math.round((remaining - cover) * 100) / 100
-        return { id: it.id, nonEnergy: it.nonEnergy, cover: Math.round(cover * 100) / 100 }
+      // Distribui o caução de aluguel+água: meses anteriores (mais antigo primeiro), depois o proporcional.
+      let remainingRent = rentCovered
+      const priorRentCovers = priorItems.map(it => {
+        const cover = payRentWithCaucao ? Math.min(it.nonEnergy, remainingRent) : 0
+        remainingRent = round2(remainingRent - cover)
+        return { id: it.id, nonEnergy: it.nonEnergy, cover: round2(cover) }
       })
-      const proRataNonEnergy = Math.round((proRataRent + proRataWater) * 100) / 100
-      const proRataCover = payRentWithCaucao ? Math.min(proRataNonEnergy, remaining) : 0
+      const proRataRentCover = payRentWithCaucao ? round2(Math.min(proRataNonEnergy, remainingRent)) : 0
 
-      if ((generateProRata || payRentWithCaucao) && proRata > 0) {
+      // Distribui o caução de energia: energia em aberto (anteriores), depois a energia fixa do proporcional.
+      let remainingEnergy = energyCovered
+      const priorEnergyCovers = openEnergyItems.map(it => {
+        const cover = payEnergyWithCaucao ? Math.min(it.amount, remainingEnergy) : 0
+        remainingEnergy = round2(remainingEnergy - cover)
+        return { id: it.id, amount: it.amount, cover: round2(cover) }
+      })
+      const proRataEnergyCover = payEnergyWithCaucao ? round2(Math.min(proRataEnergy, remainingEnergy)) : 0
+
+      // 1) Lançamento proporcional do mês da saída
+      if ((generateProRata || payRentWithCaucao || payEnergyWithCaucao) && proRata > 0) {
         const { data: { user } } = await supabase.auth.getUser()
         if (user) {
-          const [y, m] = rescissionDate.split('-').map(Number)
-          const refMonth = `${y}-${pad(m)}-01`
-
           // Ao abater do caução, a multa não é cobrada do inquilino neste lançamento
           const chargePenaltyToTenant = penalty > 0 && !applyPenaltyToCaucao && !payRentWithCaucao
-          const hasEnergy = proRataEnergy > 0
-          const settled = proRataCover > 0
-          const fullyCovered = proRataCover >= proRataNonEnergy - 0.001
+          const nonEnergyFullyCovered = proRataNonEnergy <= 0 || proRataRentCover >= proRataNonEnergy - 0.001
+          const energyFullyCovered = proRataEnergy > 0 && proRataEnergyCover >= proRataEnergy - 0.001
 
           const { error: entryErr } = await supabase
             .from('monthly_entries')
@@ -223,33 +233,31 @@ export function ContractStatusButton({ contract }: Props) {
               contract_id: contract.id,
               property_id: contract.property_id,
               owner_id: user.id,
-              reference_month: refMonth,
+              reference_month: exitMonth,
               due_date: rescissionDate,
               rent_value: proRataRent,
               water_amount: proRataWater > 0 ? proRataWater : null,
-              energy_amount: hasEnergy ? proRataEnergy : null,
+              energy_amount: proRataEnergy > 0 ? proRataEnergy : null,
               extra_amount: chargePenaltyToTenant ? penalty : null,
               extra_description: chargePenaltyToTenant ? 'Multa rescisória' : null,
-              // Caução cobre aluguel + água (até o limite); energia fica à parte (energy_paid).
-              // caucao_amount: parte quitada com caução — não conta como recebido.
-              is_paid: fullyCovered && !chargePenaltyToTenant,
-              settled_by_caucao: settled,
-              caucao_amount: Math.round(proRataCover * 100) / 100,
-              payment_date: settled ? rescissionDate : null,
-              energy_paid: false,
-              energy_payment_date: null,
-              notes: `Rescisão — ${proRataResult.periodLabel}${settled ? ' · Aluguel/água quitado com o caução' : ''}`,
+              is_paid: nonEnergyFullyCovered && proRataRentCover > 0 && !chargePenaltyToTenant,
+              settled_by_caucao: proRataRentCover > 0,
+              caucao_amount: proRataRentCover,
+              payment_date: proRataRentCover > 0 ? rescissionDate : null,
+              energy_paid: energyFullyCovered,
+              energy_payment_date: energyFullyCovered ? rescissionDate : null,
+              energy_caucao_amount: proRataEnergyCover,
+              notes: `Rescisão — proporcional ${proRataDays} dia(s) de ${exitMonthLabel}`,
             }, { onConflict: 'contract_id,reference_month', ignoreDuplicates: false })
-
           if (entryErr) throw new Error(`Erro ao gerar lançamento: ${entryErr.message}`)
         }
       }
 
-      // Abate do caução as mensalidades em aberto, cada uma até o limite disponível
-      for (const oc of outstandingCovers) {
+      // 2) Abate do caução as mensalidades anteriores (aluguel + água)
+      for (const oc of priorRentCovers) {
         if (!payRentWithCaucao || oc.cover <= 0) continue
         const fully = oc.cover >= oc.nonEnergy - 0.001
-        const { error: settleErr } = await supabase
+        const { error: e } = await supabase
           .from('monthly_entries')
           .update({
             caucao_amount: oc.cover,
@@ -259,7 +267,22 @@ export function ContractStatusButton({ contract }: Props) {
             notes: fully ? 'Aluguel/água quitado com o caução' : 'Parte do aluguel/água quitada com o caução',
           })
           .eq('id', oc.id)
-        if (settleErr) throw new Error(`Erro ao quitar aluguel em aberto: ${settleErr.message}`)
+        if (e) throw new Error(`Erro ao quitar aluguel em aberto: ${e.message}`)
+      }
+
+      // 3) Abate do caução a energia em aberto (meses anteriores)
+      for (const ec of priorEnergyCovers) {
+        if (!payEnergyWithCaucao || ec.cover <= 0) continue
+        const fully = ec.cover >= ec.amount - 0.001
+        const { error: e } = await supabase
+          .from('monthly_entries')
+          .update({
+            energy_caucao_amount: ec.cover,
+            energy_paid: fully,
+            energy_payment_date: rescissionDate,
+          })
+          .eq('id', ec.id)
+        if (e) throw new Error(`Erro ao quitar energia em aberto: ${e.message}`)
       }
 
       setShowModal(false)
@@ -298,7 +321,7 @@ export function ContractStatusButton({ contract }: Props) {
 
               {/* Data de rescisão */}
               <div>
-                <label className="block text-sm font-medium text-slate-300 mb-1">Data da rescisão</label>
+                <label className="block text-sm font-medium text-slate-300 mb-1">Data da saída</label>
                 <input
                   type="date"
                   value={rescissionDate}
@@ -340,43 +363,26 @@ export function ContractStatusButton({ contract }: Props) {
                 )}
               </div>
 
-              {/* Aluguel proporcional */}
+              {/* Acerto de saída */}
               <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 space-y-3">
-                <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">Aluguel proporcional</p>
-                {loadingLastPayment ? (
-                  <p className="text-sm text-slate-500">Verificando último pagamento...</p>
+                <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">Acerto de saída</p>
+                {loadingData ? (
+                  <p className="text-sm text-slate-500">Carregando mensalidades...</p>
                 ) : (
                   <>
-                    <div className="text-xs text-slate-500 mb-2">
-                      {lastPaidRefMonth
-                        ? `Último pago: ${new Date(lastPaidRefMonth + 'T00:00:00').toLocaleString('pt-BR', { month: 'long', year: 'numeric' })}`
-                        : 'Nenhum lançamento pago — usando início do contrato'}
-                    </div>
+                    {/* Proporcional do mês da saída */}
                     {proRata > 0 ? (
                       <>
                         <div className="flex justify-between text-sm">
-                          <span className="text-slate-400">{proRataResult.periodLabel}</span>
+                          <span className="text-slate-400">Proporcional — {proRataDays} dia(s) de {exitMonthLabel}</span>
                           <span className="font-semibold text-white">{fmt(proRata)}</span>
                         </div>
-                        {/* Breakdown do valor base */}
                         <div className="mt-1 space-y-0.5 text-xs text-slate-500 pl-1">
-                          <div className="flex justify-between">
-                            <span>Aluguel</span><span>{fmt(proRataRent)}</span>
-                          </div>
-                          {waterFixed > 0 && (
-                            <div className="flex justify-between">
-                              <span>Água (fixo)</span><span>{fmt(proRataWater)}</span>
-                            </div>
-                          )}
-                          {energyFixed > 0 && (
-                            <div className="flex justify-between">
-                              <span>Energia (fixo)</span><span>{fmt(proRataEnergy)}</span>
-                            </div>
-                          )}
+                          <div className="flex justify-between"><span>Aluguel</span><span>{fmt(proRataRent)}</span></div>
+                          {waterFixed > 0 && <div className="flex justify-between"><span>Água (fixo)</span><span>{fmt(proRataWater)}</span></div>}
+                          {energyFixed > 0 && <div className="flex justify-between"><span>Energia (fixo)</span><span>{fmt(proRataEnergy)}</span></div>}
                           {hasConsumption && (
-                            <p className="mt-1 text-slate-600 italic">
-                              Consumo variável será lançado na tela de Mensalidades.
-                            </p>
+                            <p className="mt-1 text-slate-600 italic">Consumo variável do mês é lançado na tela de Mensalidades.</p>
                           )}
                         </div>
                         <label className="flex items-center gap-2 text-sm cursor-pointer mt-2">
@@ -391,32 +397,47 @@ export function ContractStatusButton({ contract }: Props) {
                         </label>
                       </>
                     ) : (
-                      <p className="text-sm text-emerald-400">Período já coberto — sem valor proporcional a cobrar.</p>
+                      <p className="text-sm text-slate-500">Sem proporcional a cobrar neste mês.</p>
                     )}
 
-                    {/* Aluguel + água em aberto + opção de abater do caução */}
-                    {outstanding.total > 0 && (
+                    {/* Mensalidades anteriores em aberto */}
+                    {priorTotal > 0 && (
                       <div className="flex justify-between border-t border-slate-800 pt-2 text-sm">
-                        <span className="text-slate-400">Aluguel + água em aberto</span>
-                        <span className="font-semibold text-white">{fmt(outstanding.total)}</span>
+                        <span className="text-slate-400">Meses anteriores em aberto (aluguel + água)</span>
+                        <span className="font-semibold text-white">{fmt(priorTotal)}</span>
                       </div>
                     )}
+
+                    {/* Abater aluguel + água do caução */}
                     {guaranteeAmount > 0 && rentToCover > 0 && (
                       <label className="flex items-center gap-2 text-sm cursor-pointer">
                         <input type="checkbox" checked={payRentWithCaucao} onChange={e => setPayRentWithCaucao(e.target.checked)} className="accent-indigo-600" />
                         <span className="text-slate-300">Abater aluguel + água do caução ({fmt(rentToCover)})</span>
                       </label>
                     )}
-                    {payRentWithCaucao && (
-                      rentExcess > 0 ? (
-                        <p className="text-xs text-amber-400/90">
-                          O caução cobre {fmt(rentCovered)}. Faltam <span className="font-semibold">{fmt(rentExcess)}</span> de aluguel+água que o inquilino continua devendo. A energia também fica com o inquilino.
-                        </p>
-                      ) : (
-                        <p className="text-xs text-slate-500">
-                          Aluguel e água ({fmt(rentCovered)}) são descontados do caução. A energia o inquilino continua pagando.
-                        </p>
-                      )
+                    {payRentWithCaucao && rentExcess > 0 && (
+                      <p className="text-xs text-amber-400/90">
+                        O caução cobre {fmt(rentCovered)} de aluguel+água. Faltam <span className="font-semibold">{fmt(rentExcess)}</span> que o inquilino continua devendo.
+                      </p>
+                    )}
+
+                    {/* Energia / consumo em aberto */}
+                    {energyToSettle > 0 && (
+                      <div className="flex justify-between border-t border-slate-800 pt-2 text-sm">
+                        <span className="text-slate-400">Energia / consumo em aberto</span>
+                        <span className="font-semibold text-white">{fmt(energyToSettle)}</span>
+                      </div>
+                    )}
+                    {guaranteeAmount > 0 && energyToSettle > 0 && (
+                      <label className="flex items-center gap-2 text-sm cursor-pointer">
+                        <input type="checkbox" checked={payEnergyWithCaucao} onChange={e => setPayEnergyWithCaucao(e.target.checked)} className="accent-indigo-600" />
+                        <span className="text-slate-300">Abater energia do caução ({fmt(energyToSettle)})</span>
+                      </label>
+                    )}
+                    {payEnergyWithCaucao && energyExcess > 0 && (
+                      <p className="text-xs text-amber-400/90">
+                        O caução cobre {fmt(energyCovered)} de energia. Faltam <span className="font-semibold">{fmt(energyExcess)}</span> que o inquilino continua devendo.
+                      </p>
                     )}
                   </>
                 )}
@@ -441,6 +462,12 @@ export function ContractStatusButton({ contract }: Props) {
                       <div className="flex justify-between">
                         <span className="text-slate-400">− Aluguel + água</span>
                         <span className="text-rose-400">−{fmt(rentCovered)}</span>
+                      </div>
+                    )}
+                    {payEnergyWithCaucao && energyCovered > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">− Energia</span>
+                        <span className="text-rose-400">−{fmt(energyCovered)}</span>
                       </div>
                     )}
                     <div className="flex items-center justify-between">
@@ -473,7 +500,7 @@ export function ContractStatusButton({ contract }: Props) {
               </button>
               <button
                 onClick={handleConfirm}
-                disabled={loading || loadingLastPayment}
+                disabled={loading || loadingData}
                 className="rounded-md bg-rose-700 px-4 py-2 text-sm font-medium text-white transition hover:bg-rose-600 disabled:opacity-50"
               >
                 {loading ? 'Rescindindo...' : 'Confirmar Rescisão'}
