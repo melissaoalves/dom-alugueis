@@ -129,6 +129,13 @@ export async function generateMonthEntries(referenceMonth: string): Promise<{ to
     return new Date(y, m - 1, d)
   }
 
+  // Limita o dia ao último dia real do mês (ex.: dia 31 em novembro vira 30, em fevereiro vira 28/29).
+  // Sem isso, `new Date(ano, mês, 31)` de um mês sem dia 31 "transborda" para o mês seguinte
+  // e corrompe o cálculo do ciclo de faturamento.
+  const lastDayOfMonth = (year: number, monthIndex: number) => new Date(year, monthIndex + 1, 0).getDate()
+  const dayInMonth = (year: number, monthIndex: number, day: number) =>
+    new Date(year, monthIndex, Math.min(day, lastDayOfMonth(year, monthIndex)))
+
   // due_date = mês seguinte ao referenceMonth, no dia due_day do contrato
   const dueMonthNum = refMonthNum === 12 ? 1 : refMonthNum + 1
   const dueYearNum = refMonthNum === 12 ? refYear + 1 : refYear
@@ -154,8 +161,9 @@ export async function generateMonthEntries(referenceMonth: string): Promise<{ to
     if (isNaN(rentValue)) rentValue = 0
 
     // Define o início e fim do ciclo de faturamento deste mês
-    const cycleStart = new Date(refYear, refMonthNum - 1, c.due_day ?? 10)
-    const cycleEnd = new Date(dueYearNum, dueMonthNum - 1, c.due_day ?? 10)
+    // (dia limitado ao último dia real do mês, pra não transbordar quando o vencimento for 31)
+    const cycleStart = dayInMonth(refYear, refMonthNum - 1, c.due_day ?? 10)
+    const cycleEnd = dayInMonth(dueYearNum, dueMonthNum - 1, c.due_day ?? 10)
     const cycleDays = Math.round((cycleEnd.getTime() - cycleStart.getTime()) / (1000 * 60 * 60 * 24))
 
     const contractStart = parseLocalDate(c.start_date)
